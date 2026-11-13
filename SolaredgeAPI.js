@@ -319,6 +319,14 @@ class SolaredgeAPI {
 				};
 			}
 
+			const lastTs = (devices, metric) => Object.values(devices || {})
+				.map(d => d[metric] && d[metric].values && d[metric].values.length > 0 ? d[metric].values[d[metric].values.length-1].timestamp : undefined)
+				.filter(t => t).join(",") || "none";
+			console.log(`PowerFlow from API: window ${from}..${to}, meters: ${Object.keys(meters || {}).length}, ` +
+				`production@${lastTs(meters, "productionPower")} consumption@${lastTs(meters, "consumptionPower")} import@${lastTs(meters, "importPower")}, ` +
+				`storage buckets: ${storage.length} (latest ${latestStorage ? latestStorage.timeStamp.toISOString() + " soc=" + latestStorage.socPercent : "none"}), ` +
+				`result PV=${currentPowerflow.PV.currentPower} LOAD=${currentPowerflow.LOAD.currentPower} GRID=${currentPowerflow.GRID.currentPower} kW`);
+
 			if (this.maxPower.value < currentPowerflow.PV.currentPower) {
 				this.maxPower = currentPowerflow.PV.currentPower;
 			}
