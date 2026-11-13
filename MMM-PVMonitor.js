@@ -29,7 +29,7 @@ Module.register("MMM-PVMonitor", {
 	autarchy: undefined,
 	timestamp: undefined,
 	requestCount: 0,
-	lastError: undefined,
+	errors: {},
 	html: "Loading...",
 
 	siteDetails: {
@@ -72,6 +72,9 @@ Module.register("MMM-PVMonitor", {
 
 		this.updateDom(); // Create basic DOM structure
 
+		// Re-render the summary regularly so that stale data is flagged even if no updates arrive
+		setInterval(() => this.updateSummary(), 10*60*1000);
+
 		// Create the diagram after a short delay to ensure the DOM is ready
 		setTimeout(() => {
 			this.chart = this.buildChart();
@@ -102,15 +105,16 @@ Module.register("MMM-PVMonitor", {
 		console.log(`Module ${this.name}: socketNotification ${notification} with payload ${JSON.stringify(payload)} received`);
 
 		if (notification === "SITEDETAILS") {
+			delete this.errors.siteDetails;
 			this.siteDetails = payload;
 		}
 
 		if (notification === "POWERFLOW") {
-			this.lastError = undefined;
+			delete this.errors.powerflow;
 			this.powerFlow = payload.powerflow;
 			this.requestCount = payload.requestCount;
 			this.productionSpan = payload.productionSpan;
-			this.timestamp = new Date();
+			this.timestamp = payload.timestamp ? new Date(payload.timestamp) : new Date();
 			if (this.powerFlow.PV.currentPower >= this.siteDetails.maxPower.value) {
 				this.siteDetails.maxPower.value = this.powerFlow.PV.currentPower;
 				this.siteDetails.maxPower.timestamp = Date.now();
@@ -118,16 +122,17 @@ Module.register("MMM-PVMonitor", {
 			}
 
 			this.updatePowerFlowTable();
+			this.updateSummary();
 		}
 
 		if (notification === "PRODUCTION") {
-			this.lastError = undefined;
+			delete this.errors.production;
 			this.energy = payload;
-			this.updateDom(0);
+			this.updateSummary();
 		}
 
 		if (notification === "AUTARCHY") {
-			this.lastError = undefined;
+			delete this.errors.autarchy;
 			this.autarchy = payload;
 
 			this.updateSummary();
@@ -170,12 +175,14 @@ Module.register("MMM-PVMonitor", {
 			this.updateDom(500);
 		}
 
-		if (notification === "PVERROR" ||
-			notification === "TESLAERROR") {
-			//this.powerFlow = undefined;
-			this.lastError = payload;
-			//this.timestamp = new Date();
-			this.updateDom(0);
+		if (notification === "PVERROR") { // payload: { source: "powerflow"|"production"|"siteDetails"|"autarchy", message: string }
+			this.errors[payload.source] = payload.message;
+			this.updateSummary();
+		}
+
+		if (notification === "TESLAERROR") {
+			this.errors.tesla = payload;
+			this.updateSummary();
 		}
 	},
 
@@ -254,7 +261,8 @@ Module.register("MMM-PVMonitor", {
 	updateTeslaData: function (teslaData) {
 		console.log(`Module ${this.name}: updateTeslaData() called`);
 		
-		document.getElementById("teslaChargingState").innerHTML =
+		const stateDiv = document.getElementById("teslaChargingState");
+		if (stateDiv) stateDiv.innerHTML =
 			`Ladestatus: ${teslaData.chargingState}; noch ${teslaData.minutesToFullCharge} max. (Stand: ${new Date(teslaData.timestamp).toLocaleTimeString()})`;
 
 		const milesToKm = 1.609344;
@@ -263,7 +271,8 @@ Module.register("MMM-PVMonitor", {
 		var teslaEstimatedBatteryRange = teslaData ? Math.round(teslaData.estimatedBatteryRange * milesToKm) : "?";
 
 		var text = `${teslaBatteryLevel}% / ${teslaBatteryRange}(${teslaEstimatedBatteryRange})km`;
-		document.getElementById("teslaCharge").innerHTML = text;
+		const chargeSpan = document.getElementById("teslaCharge");
+		if (chargeSpan) chargeSpan.innerHTML = text;
 	},
 
 	/**
@@ -351,6 +360,16 @@ Module.register("MMM-PVMonitor", {
 		}
 	},
 
+	// Data is considered stale if it is older than 2 hours while updates are expected
+	isStale: function() {
+		if (!this.timestamp) return false;
+		const toMinutes = (s) => { const [h, m] = s.split(":").map(Number); return h*60 + (m || 0); };
+		const now = new Date();
+		const minutes = now.getHours()*60 + now.getMinutes();
+		const active = minutes >= toMinutes(this.config.activeFrom) && minutes <= toMinutes(this.config.activeUntil);
+		return active && (now - this.timestamp) > 2*60*60*1000;
+	},
+
 	fillSummary: function(powerFlow) {
 		try {
 			var productionToday = this.energy ? `${this.beautifyEnergy(this.energy.productionToday, this.energy.unit)}` : "?";
@@ -358,14 +377,24 @@ Module.register("MMM-PVMonitor", {
 
 			var autarchy = this.autarchy ? Math.round(this.autarchy.percentage * 100) : "?";
 
+			var timestamp = this.timestamp ? this.timestamp.toLocaleTimeString() : "?";
+			if (this.timestamp && this.timestamp.toDateString() !== new Date().toDateString())
+				timestamp = this.timestamp.toLocaleString();
+			if (this.isStale())
+				timestamp += " (veraltet)";
+
+			const errorHtml = Object.entries(this.errors)
+				.map(([source, message]) => `<div class="lastError">Fehler (${source}): ${message}</div>`)
+				.join("");
+
 			// var teslaTimestamp = this.teslaData ? new Date(this.teslaData.timestamp).toLocaleTimeString() : "?";
 			// var teslaChargingState = this.teslaData ? this.teslaData.chargingState : "?";
 			// var teslaState = this.teslaData ? this.teslaData.state : "?";
 			// var teslamaxutesToFullCharge = this.teslaData ? this.teslaData.maxutesToFullCharge : 0;
 
 			const summary =
-			`<div class="summary">
-				Stand: ${this.timestamp.toLocaleTimeString()}; Produktion heute: ${productionToday} (gestern ${productionYesterday})
+			`${errorHtml}<div class="summary">
+				Stand: ${timestamp}; Produktion heute: ${productionToday} (gestern ${productionYesterday})
 			</div>
 			<div class="summary" style="display:none">
 				PeakPower ${this.siteDetails.peakPower} kW (max ${this.siteDetails.maxPower.value} kW am ${new Date(this.siteDetails.maxPower.timestamp).toLocaleString()})
@@ -396,6 +425,7 @@ Module.register("MMM-PVMonitor", {
 			const tableHtml = this.fillTableTemplate(this.powerFlow);
 			const tableDiv = document.getElementById("powerflowTable");
 			tableDiv.innerHTML = tableHtml;
+			if (this.teslaData) this.updateTeslaData(this.teslaData);
 			
 			document.getElementById("powerflowLoading")?.remove();
 			
@@ -407,7 +437,9 @@ Module.register("MMM-PVMonitor", {
 		console.log(`Module ${this.name}: updateSummary() called`);
 		const summaryHtml = this.fillSummary();
 		const summaryDiv = document.getElementById("summary");
+		if (!summaryDiv) return;
 		summaryDiv.innerHTML = summaryHtml;
+		if (this.teslaData) this.updateTeslaData(this.teslaData);
 		
 		document.getElementById("summaryLoading")?.remove();
 

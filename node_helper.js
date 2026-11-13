@@ -17,6 +17,9 @@ module.exports = NodeHelper.create({
 	timerStorage: undefined,
 	dailyJob: undefined,
 	cache: {},
+	cacheTime: {},
+	errors: {},
+	retryTimers: {},
 	throttlerPowerFlow: undefined,
 	teslaThrottler: undefined,
 	teslaTimer: undefined,
@@ -98,18 +101,27 @@ module.exports = NodeHelper.create({
 
 				this.setupTeslaApi();
 
-				// Re-sent cached data on reconfiguration (e.g. browser reload) to save API credits
-				if (this.cache.siteDetails) this.sendSocketNotification("SITEDETAILS", this.cache.siteDetails);
-				else await this.fetchSiteDetailsAsync();
+				// Re-send cached data on reconfiguration (e.g. browser reload) to save API credits,
+				// unless it is outdated. Errors that occurred before are replayed as well, since new clients have not seen them.
+				const sameDay = (t) => t && new Date(t).toDateString() === new Date().toDateString();
+				const useCache = (source, fresh, notification, refetch) => {
+					if (this.cache[source] && fresh) {
+						this.sendSocketNotification(notification, this.cache[source]);
+						if (this.errors[source])
+							this.sendSocketNotification("PVERROR", { source: source, message: this.errors[source] });
+						return Promise.resolve();
+					}
+					return refetch();
+				};
 
-				if (this.cache.powerflow) this.sendSocketNotification("POWERFLOW", this.cache.powerflow);
-				else this.throttlerPowerFlow.forceExecute(() => this.fetchPowerFlowAsync());
+				await useCache("siteDetails", sameDay(this.cacheTime.siteDetails), "SITEDETAILS", () => this.fetchSiteDetailsAsync());
 
-				if (this.cache.production) this.sendSocketNotification("PRODUCTION", this.cache.production);
-				else this.fetchProductionAsync();
+				const powerflowAge = Date.now() - (this.cacheTime.powerflow || 0);
+				await useCache("powerflow", powerflowAge < 60*60*1000 || !this.isActiveTime(), "POWERFLOW",
+							   () => new Promise(resolve => { this.throttlerPowerFlow.forceExecute(() => this.fetchPowerFlowAsync().then(resolve)); }));
 
-				if (this.cache.autarchy) this.sendSocketNotification("AUTARCHY", this.cache.autarchy);
-				else this.fetchAutarchyAsync();
+				useCache("production", sameDay(this.cacheTime.production), "PRODUCTION", () => this.fetchProductionAsync());
+				useCache("autarchy", sameDay(this.cacheTime.autarchy), "AUTARCHY", () => this.fetchAutarchyAsync());
 				
 				this.teslaThrottler.forceExecute(() => this.fetchTeslaChargeAsync());
 				break;
@@ -255,6 +267,27 @@ module.exports = NodeHelper.create({
 			   minutes <= toMinutes(this.config.activeUntil || "21:30");
 	},
 
+	reportError: function(source, err) {
+		console.error(`Error fetching ${source}: ${err}`);
+		this.errors[source] = `${err}`;
+		this.sendSocketNotification("PVERROR", { source: source, message: `${err}` });
+	},
+
+	// Retry a failed daily fetch every 30 minutes until it succeeds
+	retryLater: function(source, fn) {
+		if (this.retryTimers[source]) return;
+		this.retryTimers[source] = setTimeout(() => {
+			delete this.retryTimers[source];
+			fn();
+		}, 30*60*1000);
+	},
+
+	succeeded: function(source, data) {
+		this.cache[source] = data;
+		this.cacheTime[source] = Date.now();
+		delete this.errors[source];
+	},
+
 	fetchPowerFlowAsync: async function() {
 	
 		if (!this.config){
@@ -273,14 +306,14 @@ module.exports = NodeHelper.create({
 			const powerflowReply = {
 				powerflow: powerFlow,
 				productionSpan: this.productionSpan,
-				requestCount: this.throttlerPowerFlow.todaysCallCount
+				requestCount: this.throttlerPowerFlow.todaysCallCount,
+				timestamp: Date.now() // time of the measurement, the module shows this as "Stand"
 			};
 
-			this.cache.powerflow = powerflowReply;
+			this.succeeded("powerflow", powerflowReply);
 			this.sendSocketNotification("POWERFLOW", powerflowReply);
 		} catch (err) {
-			console.error("Error fetching power flow:", err);
-			this.sendSocketNotification("PVERROR", `${err}`);
+			this.reportError("powerflow", err);
 		}
 	},
 
@@ -292,11 +325,11 @@ module.exports = NodeHelper.create({
 
 		try {
 			const production = await this.solarEdgeApi.fetchProduction();
-			this.cache.production = production;
+			this.succeeded("production", production);
 			this.sendSocketNotification("PRODUCTION", production);
 		} catch (err) {
-			console.error("Error fetching production:", err);
-			this.sendSocketNotification("PVERROR", `${err}`);
+			this.reportError("production", err);
+			this.retryLater("production", () => this.fetchProductionAsync());
 		}
 	},
 
@@ -308,11 +341,11 @@ module.exports = NodeHelper.create({
 
 		try {
 			const siteDetails = await this.solarEdgeApi.fetchSiteDetails();
-			this.cache.siteDetails = siteDetails;
+			this.succeeded("siteDetails", siteDetails);
 			this.sendSocketNotification("SITEDETAILS", siteDetails);
 		} catch (err) {
-			console.error("Error fetching site details:", err);
-			this.sendSocketNotification("PVERROR", `${err}`);
+			this.reportError("siteDetails", err);
+			this.retryLater("siteDetails", () => this.fetchSiteDetailsAsync());
 		}
 	},
 
@@ -326,11 +359,12 @@ module.exports = NodeHelper.create({
 
 		try{
 			const autarchy = await this.solarEdgeApi.fetchAutarchy();
-			this.cache.autarchy = autarchy;
+			this.succeeded("autarchy", autarchy);
 			this.sendSocketNotification("AUTARCHY", autarchy);
 			console.log(`node_helper ${this.name}: sent AUTARCHY`);
 		} catch (err) {
-			console.error("Error fetching autarchy data:", err);
+			this.reportError("autarchy", err);
+			this.retryLater("autarchy", () => this.fetchAutarchyAsync());
 		}
 	},
 
@@ -492,7 +526,7 @@ module.exports = NodeHelper.create({
 			this.sendSocketNotification("STORAGEDATA", storageData);
 			console.log(`node_helper ${this.name}: sent STORAGEDATA`);
 		} catch (err) {
-			console.error("Error fetching storage data:", err);
+			console.error(`Error fetching storage data: ${err}`);
 		}
 	},
 });

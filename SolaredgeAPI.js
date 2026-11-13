@@ -119,27 +119,47 @@ class SolaredgeAPI {
 		if (!this.#refreshPromise) {
 			this.#refreshPromise = (async () => {
 				try {
-					const res = await axios.post(`${BASE_URL}/oauth2/token`, {
-						grant_type: "refresh_token",
-						refresh_token: this.#refreshToken,
-						client_id: this.#clientId,
-						client_secret: this.#clientSecret
-					});
+					// Standard OAuth2 request first: form encoded, client credentials via HTTP Basic auth.
+					// Fall back to a JSON body with the credentials inside.
+					var res;
+					try {
+						res = await axios.post(`${BASE_URL}/oauth2/token`,
+							new URLSearchParams({ grant_type: "refresh_token", refresh_token: this.#refreshToken }).toString(),
+							{
+								auth: { username: this.#clientId, password: this.#clientSecret },
+								headers: { "Content-Type": "application/x-www-form-urlencoded" }
+							});
+					} catch (firstError) {
+						console.warn(`Token refresh with Basic auth failed: ${this.#describeError(firstError)}, trying JSON body`);
+						res = await axios.post(`${BASE_URL}/oauth2/token`, {
+							grant_type: "refresh_token",
+							refresh_token: this.#refreshToken,
+							client_id: this.#clientId,
+							client_secret: this.#clientSecret
+						});
+					}
 					this.#accessToken = res.data.access_token;
 					this.#refreshToken = res.data.refresh_token || this.#refreshToken;
 					this.#expiresAt = Date.now() + (res.data.expires_in || 7200)*1000;
 					this.#saveTokens();
 					console.log("SolarEdge tokens refreshed");
 				} catch (error) {
-					console.error(`Refreshing SolarEdge tokens failed: ${error}`,
-						error.response ? JSON.stringify(error.response.data) : "");
-					throw error;
+					// Do not log the error object itself, it contains the request with the client secret
+					console.error(`Refreshing SolarEdge tokens failed: ${this.#describeError(error)}`);
+					throw new Error(`Refreshing SolarEdge tokens failed: ${this.#describeError(error)}`);
 				} finally {
 					this.#refreshPromise = undefined;
 				}
 			})();
 		}
 		return this.#refreshPromise;
+	}
+
+	#describeError(error) {
+		if (error.response) {
+			return `HTTP ${error.response.status} ${JSON.stringify(error.response.data)}`;
+		}
+		return error.message;
 	}
 
 	// Local time with UTC offset, the API rejects date-times without a time zone: 2026-05-01T00:00:00+02:00

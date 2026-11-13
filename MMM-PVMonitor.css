@@ -135,3 +135,7 @@
     width: 400px;
     height: 200px;
 }
+.lastError {
+	color: #ff6666;
+	font-size: 0.8em;
+}
