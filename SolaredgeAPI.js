@@ -215,6 +215,14 @@ class SolaredgeAPI {
 		}
     }
 
+	// Newest value of a series that is not null. The bucket that has just begun is returned with value null.
+	#lastValue(values) {
+		for (var i = (values || []).length - 1; i >= 0; i--) {
+			if (values[i].value !== null && values[i].value !== undefined) return values[i];
+		}
+		return undefined;
+	}
+
 	// Last value of each metric over all meters, summed (in the metric's unit)
 	#sumLatest(devices, metric) {
 		var found = false;
@@ -223,10 +231,11 @@ class SolaredgeAPI {
 
 		for (const serial of Object.keys(devices || {})) {
 			const m = devices[serial][metric];
-			if (m && m.values && m.values.length > 0) {
+			const last = m ? this.#lastValue(m.values) : undefined;
+			if (last) {
 				found = true;
 				unit = m.unit;
-				sum += m.values[m.values.length-1].value;
+				sum += last.value;
 			}
 		}
 
@@ -275,21 +284,25 @@ class SolaredgeAPI {
 				return v ? this.#toKw(v.value, v.unit) : undefined;
 			};
 
-			var pv = kw("productionPower");
-			if (pv === undefined) {
-				const powerRes = await this.#http.get(`/sites/${this.#siteId}/power`, {
-					params: { resolution: "QUARTER_HOUR", unit: "KW", from: from, to: to }
-				});
-				const values = powerRes.data.values || [];
-				pv = values.length > 0 ? this.#toKw(values[values.length-1].value, powerRes.data.unit) : 0;
-			}
 			const imported = kw("importPower") || 0;
 			const exported = kw("exportPower") || 0;
 
 			const latestStorage = storage.length > 0 ? storage[storage.length-1] : undefined;
 			const storagePower = latestStorage ? latestStorage.power/1000 : 0; // positive: charging
 
+			// Energy balance: load = PV + import - export - storage charge. No meter reports PV on this site,
+			// so PV is derived from the balance (saves the /power call, i.e. one credit per update).
+			var pv = kw("productionPower");
 			var load = kw("consumptionPower");
+			if (pv === undefined && load !== undefined) {
+				pv = Math.max(0, load - imported + exported + storagePower);
+			} else if (pv === undefined) {
+				const powerRes = await this.#http.get(`/sites/${this.#siteId}/power`, {
+					params: { resolution: "QUARTER_HOUR", unit: "KW", from: from, to: to }
+				});
+				const lastPower = this.#lastValue(powerRes.data.values);
+				pv = lastPower ? this.#toKw(lastPower.value, powerRes.data.unit) : 0;
+			}
 			if (load === undefined) {
 				load = pv + imported - exported - storagePower;
 			}
@@ -320,7 +333,7 @@ class SolaredgeAPI {
 			}
 
 			const lastTs = (devices, metric) => Object.values(devices || {})
-				.map(d => d[metric] && d[metric].values && d[metric].values.length > 0 ? d[metric].values[d[metric].values.length-1].timestamp : undefined)
+				.map(d => { const l = d[metric] ? this.#lastValue(d[metric].values) : undefined; return l ? l.timestamp : undefined; })
 				.filter(t => t).join(",") || "none";
 			console.log(`PowerFlow from API: window ${from}..${to}, meters: ${Object.keys(meters || {}).length}, ` +
 				`production@${lastTs(meters, "productionPower")} consumption@${lastTs(meters, "consumptionPower")} import@${lastTs(meters, "importPower")}, ` +
@@ -438,16 +451,17 @@ class SolaredgeAPI {
 						if (!buckets.has(ts)) buckets.set(ts, { charge: 0, discharge: 0, soc: [] });
 						return buckets.get(ts);
 					};
+					const valid = (v) => v.value !== null && v.value !== undefined;
 
 					const batteries = res.data.storage || {};
 					for (const serial of Object.keys(batteries)) {
 						const b = batteries[serial];
-						((b.chargePower || {}).values || []).forEach(v => bucket(v.timestamp).charge += v.value);
-						((b.dischargePower || {}).values || []).forEach(v => bucket(v.timestamp).discharge += v.value);
+						((b.chargePower || {}).values || []).filter(valid).forEach(v => bucket(v.timestamp).charge += v.value);
+						((b.dischargePower || {}).values || []).filter(valid).forEach(v => bucket(v.timestamp).discharge += v.value);
 						const soe = b.stateOfEnergy || {};
 						// Unit PERCENTAGE is a fraction (0..1) in practice, PERCENTAGE_100 is 0..100
 						const socFactor = soe.unit === "PERCENTAGE_100" ? 1 : 100;
-						(soe.values || []).forEach(v => bucket(v.timestamp).soc.push(v.value * socFactor));
+						(soe.values || []).filter(valid).forEach(v => bucket(v.timestamp).soc.push(v.value * socFactor));
 					}
 
 					for (const [ts, b] of buckets) {

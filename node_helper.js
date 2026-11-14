@@ -20,6 +20,7 @@ module.exports = NodeHelper.create({
 	cacheTime: {},
 	errors: {},
 	retryTimers: {},
+	retryAttempts: {},
 	throttlerPowerFlow: undefined,
 	teslaThrottler: undefined,
 	teslaTimer: undefined,
@@ -97,8 +98,6 @@ module.exports = NodeHelper.create({
 				
 				this.setupSolarEdgeApi();
 
-				await this.setupSpotPricesAsync();
-
 				this.setupTeslaApi();
 
 				// Re-send cached data on reconfiguration (e.g. browser reload) to save API credits,
@@ -114,11 +113,14 @@ module.exports = NodeHelper.create({
 					return refetch();
 				};
 
-				await useCache("siteDetails", sameDay(this.cacheTime.siteDetails), "SITEDETAILS", () => this.fetchSiteDetailsAsync());
+				// Spot prices are set up in the background: without network they retry for minutes and must not delay the SolarEdge data
+				this.setupSpotPricesAsync();
+
+				useCache("siteDetails", sameDay(this.cacheTime.siteDetails), "SITEDETAILS", () => this.fetchSiteDetailsAsync());
 
 				const powerflowAge = Date.now() - (this.cacheTime.powerflow || 0);
-				await useCache("powerflow", powerflowAge < 60*60*1000 || !this.isActiveTime(), "POWERFLOW",
-							   () => new Promise(resolve => { this.throttlerPowerFlow.forceExecute(() => this.fetchPowerFlowAsync().then(resolve)); }));
+				useCache("powerflow", powerflowAge < 60*60*1000 || !this.isActiveTime(), "POWERFLOW",
+						 () => new Promise(resolve => { this.throttlerPowerFlow.forceExecute(() => this.fetchPowerFlowAsync().then(resolve)); }));
 
 				useCache("production", sameDay(this.cacheTime.production), "PRODUCTION", () => this.fetchProductionAsync());
 				useCache("autarchy", sameDay(this.cacheTime.autarchy), "AUTARCHY", () => this.fetchAutarchyAsync());
@@ -207,7 +209,7 @@ module.exports = NodeHelper.create({
 			this.timerStorage = setInterval(async () => {
 				console.log(`node_helper ${this.name}: Scheduled job: Fetching storage data at ${new Date().toLocaleTimeString()}`);
 				this.storageThrottler.execute( async () => { await this.fetchStorageDataAsync(); },
-											   (r) => console.err(`fetchStorageDataAsync() throttled due to ${r}`)
+											   (r) => console.error(`fetchStorageDataAsync() throttled due to ${r}`)
 				);
 			}, 15*60*1000);
 		} catch (error) {
@@ -273,19 +275,27 @@ module.exports = NodeHelper.create({
 		this.sendSocketNotification("PVERROR", { source: source, message: `${err}` });
 	},
 
-	// Retry a failed daily fetch every 30 minutes until it succeeds
-	retryLater: function(source, fn) {
+	// Retry a failed fetch later: daily fetches every 30 minutes, others with the given delays
+	retryLater: function(source, fn, delays = [30*60*1000]) {
 		if (this.retryTimers[source]) return;
+		const attempt = this.retryAttempts[source] || 0;
+		if (attempt >= delays.length && delays.length > 1) { // give up, the regular schedule takes over
+			delete this.retryAttempts[source];
+			return;
+		}
+		const delay = delays[Math.min(attempt, delays.length-1)];
+		this.retryAttempts[source] = attempt + 1;
 		this.retryTimers[source] = setTimeout(() => {
 			delete this.retryTimers[source];
 			fn();
-		}, 30*60*1000);
+		}, delay);
 	},
 
 	succeeded: function(source, data) {
 		this.cache[source] = data;
 		this.cacheTime[source] = Date.now();
 		delete this.errors[source];
+		delete this.retryAttempts[source];
 	},
 
 	fetchPowerFlowAsync: async function() {
@@ -314,6 +324,9 @@ module.exports = NodeHelper.create({
 			this.sendSocketNotification("POWERFLOW", powerflowReply);
 		} catch (err) {
 			this.reportError("powerflow", err);
+			// e.g. network not yet up after boot: retry after 1, 2, 5 and 10 minutes while updates are due
+			if (this.isActiveTime())
+				this.retryLater("powerflow", () => this.fetchPowerFlowAsync(), [60*1000, 2*60*1000, 5*60*1000, 10*60*1000]);
 		}
 	},
 
@@ -527,6 +540,7 @@ module.exports = NodeHelper.create({
 			console.log(`node_helper ${this.name}: sent STORAGEDATA`);
 		} catch (err) {
 			console.error(`Error fetching storage data: ${err}`);
+			this.retryLater("storage", () => this.fetchStorageDataAsync(), [60*1000, 2*60*1000, 5*60*1000, 10*60*1000]);
 		}
 	},
 });
