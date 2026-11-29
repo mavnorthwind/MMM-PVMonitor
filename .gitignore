@@ -147,4 +147,5 @@ inverterData.json
 tokens.json
 
 # API docs
-docs/
+docs/credits.json
+cache.json

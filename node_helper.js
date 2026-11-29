@@ -6,10 +6,13 @@ const axios = require('axios');
 
 const Throttler = require("./Throttler.js");
 const fs = require('fs');
+const path = require('path');
 const SolaredgeAPI = require("./SolaredgeAPI.js");
 const SpotPrices = require("./SpotPrices.js");
 const { execFile, spawn } = require('child_process');
 const schedule = require('node-schedule');
+
+const CACHE_FILE = path.join(__dirname, 'cache.json');
 
 module.exports = NodeHelper.create({
 	config: undefined,
@@ -21,7 +24,11 @@ module.exports = NodeHelper.create({
 	errors: {},
 	retryTimers: {},
 	retryAttempts: {},
-	throttlerPowerFlow: undefined,
+	apiKey: undefined,
+	powerFlowFetching: false,
+	lastPowerFlowAttempt: 0,
+	lastPresence: 0,
+	updatesToday: { date: "", count: 0 },
 	teslaThrottler: undefined,
 	teslaTimer: undefined,
 	teslaData: undefined,
@@ -45,11 +52,16 @@ module.exports = NodeHelper.create({
 		
 		console.log(`node_helper ${this.name}: Starting module`);
 
-		this.throttlerPowerFlow = new Throttler();
-		// Free tier: ~2000 credits per month, a power flow update costs 2 credits.
-		// Active hours (config activeFrom/activeUntil) are checked in isActiveTime().
-		this.throttlerPowerFlow.minimumTimeBetweenCalls = 29*60*1000;
-		this.throttlerPowerFlow.maxCallsPerDay = 40;
+		// Cached SolarEdge data survives restarts, so a reboot does not cost credits for data that is still recent
+		try {
+			if (fs.existsSync(CACHE_FILE)) {
+				const saved = JSON.parse(fs.readFileSync(CACHE_FILE));
+				this.cache = saved.cache || {};
+				this.cacheTime = saved.cacheTime || {};
+			}
+		} catch (ex) {
+			console.error(`Error reading cache.json: ${ex}`);
+		}
 
 		try {
 			if (fs.existsSync("maxPower.json")) {
@@ -95,6 +107,7 @@ module.exports = NodeHelper.create({
 				}
 
 				this.config = payload;
+				this.lastPresence = Date.now(); // a module that just connected is being looked at
 				
 				this.setupSolarEdgeApi();
 
@@ -118,10 +131,13 @@ module.exports = NodeHelper.create({
 
 				useCache("siteDetails", sameDay(this.cacheTime.siteDetails), "SITEDETAILS", () => this.fetchSiteDetailsAsync());
 
-				const powerflowAge = Date.now() - (this.cacheTime.powerflow || 0);
-				useCache("powerflow", powerflowAge < 60*60*1000 || !this.isActiveTime(), "POWERFLOW",
-						 () => new Promise(resolve => { this.throttlerPowerFlow.forceExecute(() => this.fetchPowerFlowAsync().then(resolve)); }));
-
+				// Always show what we have, then update if it is old enough (see requestPowerFlowUpdate)
+				if (this.cache.powerflow) {
+					this.sendSocketNotification("POWERFLOW", this.cache.powerflow);
+					if (this.errors.powerflow)
+						this.sendSocketNotification("PVERROR", { source: "powerflow", message: this.errors.powerflow });
+				}
+				this.requestPowerFlowUpdate("config");
 				useCache("production", sameDay(this.cacheTime.production), "PRODUCTION", () => this.fetchProductionAsync());
 				useCache("autarchy", sameDay(this.cacheTime.autarchy), "AUTARCHY", () => this.fetchAutarchyAsync());
 				
@@ -167,6 +183,8 @@ module.exports = NodeHelper.create({
 				console.log(`node_helper ${this.name}: USER_PRESENCE ${payload}`);
 				if (payload) // User is present
 				{
+					this.lastPresence = Date.now();
+					this.requestPowerFlowUpdate("presence");
 					this.userPresenceThrottler.execute( async () => await this.sendSpotPrices(),
 														(r) => console.error("User presence spot price update throttled:"+r)
 													);
@@ -180,24 +198,29 @@ module.exports = NodeHelper.create({
 	 */
 	setupSolarEdgeApi: function() {
 		try {
-			console.log(`node_helper ${this.name}: Creating SolaredgeAPI instance`);
-			this.solarEdgeApi = new SolaredgeAPI(this.config.siteId,
-												 this.config.accessToken,
-												 this.config.refreshToken,
-												 this.config.clientId,
-												 this.config.clientSecret);
+			// Keep the instance across browser reloads: it holds the storage data collected so far and the credit counter
+			const apiKey = JSON.stringify([this.config.siteId, this.config.accessToken, this.config.refreshToken,
+										   this.config.clientId, this.config.clientSecret, this.config.creditResetDay]);
+			if (!this.solarEdgeApi || this.apiKey !== apiKey) {
+				console.log(`node_helper ${this.name}: Creating SolaredgeAPI instance`);
+				this.solarEdgeApi = new SolaredgeAPI(this.config.siteId,
+													 this.config.accessToken,
+													 this.config.refreshToken,
+													 this.config.clientId,
+													 this.config.clientSecret,
+													 { creditResetDay: this.config.creditResetDay });
+				this.apiKey = apiKey;
+			}
 
-			// Schedule power flow fetch according to config interval, only during active hours
-			this.timerPowerFlow = setInterval(() => {
-				if (!this.isActiveTime()) {
-					console.log(`node_helper ${this.name}: outside active hours, skipping PowerFlow update`);
-					return;
-				}
-				this.throttlerPowerFlow.execute(() => this.fetchPowerFlowAsync(),
-												(r) => console.log("PowerFlow update throttled:"+r));
-			}, this.config.interval);
-			console.log(`node_helper ${this.name}: interval set to ${this.config.interval}`);
-
+			// Power flow updates are triggered by presence (see requestPowerFlowUpdate).
+			// Optionally also on a timer during the active hours, e.g. to keep the data fresh without anyone around.
+			if (this.config.heartbeat > 0) {
+				this.timerPowerFlow = setInterval(() => {
+					if (this.isActiveTime())
+						this.requestPowerFlowUpdate("heartbeat");
+				}, this.config.heartbeat);
+				console.log(`node_helper ${this.name}: heartbeat every ${this.config.heartbeat} ms during active hours`);
+			}
 			// Production, autarchy and site details once a day, shortly after midnight
 			this.dailyJob = schedule.scheduleJob('10 0 * * *', () => {
 				this.fetchSiteDetailsAsync();
@@ -296,6 +319,74 @@ module.exports = NodeHelper.create({
 		this.cacheTime[source] = Date.now();
 		delete this.errors[source];
 		delete this.retryAttempts[source];
+
+		try {
+			fs.writeFileSync(CACHE_FILE, JSON.stringify({ cache: this.cache, cacheTime: this.cacheTime }));
+		} catch (ex) {
+			console.error(`Error writing cache.json: ${ex}`);
+		}
+	},
+
+	/**
+	 * Minimum age of the power flow data before it is fetched again. SolarEdge only publishes new data
+	 * every 15 minutes, so asking more often returns the same values and wastes credits.
+	 * The age is stretched if the credits are being used up faster than the budget allows.
+	 */
+	minPowerFlowAge: function() {
+		const toMinutes = (s) => { const [h, m] = s.split(":").map(Number); return h*60 + (m || 0); };
+		const now = new Date();
+		const minutes = now.getHours()*60 + now.getMinutes();
+		const evening = minutes >= toMinutes(this.config.eveningFrom || "18:00");
+		const base = evening ? (this.config.minAgeEvening || 30*60*1000) : (this.config.minAgeDay || 15*60*1000);
+
+		const usage = this.solarEdgeApi.creditUsage;
+		const budget = this.config.creditBudget || 1850;
+		const elapsed = (now - usage.periodStart) / 86400000;
+		const total = (usage.periodEnd - usage.periodStart) / 86400000;
+		var pressure = 1;
+		if (elapsed >= 3) { // too little data to project before that
+			pressure = Math.max(1, (usage.used / elapsed * total) / budget);
+		}
+
+		return base * pressure;
+	},
+
+	/**
+	 * Fetch the power flow if the data is old enough. Called when someone is present or the module connects.
+	 * @param {string} reason Only used for logging
+	 */
+	requestPowerFlowUpdate: function(reason) {
+		if (!this.config || !this.solarEdgeApi) return;
+
+		const now = Date.now();
+		if (this.powerFlowFetching) return;
+		if (now - this.lastPowerFlowAttempt < 45*1000) return; // after a failure, do not hammer the API
+
+		const hasCache = !!this.cache.powerflow;
+		const age = now - (this.cacheTime.powerflow || 0);
+
+		if (hasCache) {
+			const minAge = this.minPowerFlowAge();
+			if (age < minAge) {
+				console.log(`node_helper ${this.name}: PowerFlow update (${reason}) skipped, data is ${Math.round(age/60000)} min old (minimum ${Math.round(minAge/60000)} min)`);
+				return;
+			}
+
+			const usage = this.solarEdgeApi.creditUsage;
+			if (usage.used >= (this.config.creditBudget || 1850)) {
+				console.error(`node_helper ${this.name}: PowerFlow update (${reason}) skipped, credit budget of ${this.config.creditBudget || 1850} used up`);
+				return;
+			}
+		}
+
+		// Old data: show that it is being updated instead of presenting it as current
+		if (hasCache && age > (this.config.staleAfter || 30*60*1000))
+			this.sendSocketNotification("POWERFLOW_UPDATING");
+
+		console.log(`node_helper ${this.name}: PowerFlow update (${reason}), data is ${hasCache ? Math.round(age/60000) + " min old" : "not available"}, credits used: ${this.solarEdgeApi.creditUsage.used}`);
+		this.powerFlowFetching = true;
+		this.lastPowerFlowAttempt = now;
+		this.fetchPowerFlowAsync().finally(() => { this.powerFlowFetching = false; });
 	},
 
 	fetchPowerFlowAsync: async function() {
@@ -313,10 +404,14 @@ module.exports = NodeHelper.create({
 			this.productionSpan.firstProduction =
 			this.productionSpan.lastProduction = "-";
 
+			if (this.updatesToday.date !== d.toDateString())
+				this.updatesToday = { date: d.toDateString(), count: 0 };
+			this.updatesToday.count++;
+
 			const powerflowReply = {
 				powerflow: powerFlow,
 				productionSpan: this.productionSpan,
-				requestCount: this.throttlerPowerFlow.todaysCallCount,
+				requestCount: this.updatesToday.count,
 				timestamp: Date.now() // time of the measurement, the module shows this as "Stand"
 			};
 
@@ -324,9 +419,9 @@ module.exports = NodeHelper.create({
 			this.sendSocketNotification("POWERFLOW", powerflowReply);
 		} catch (err) {
 			this.reportError("powerflow", err);
-			// e.g. network not yet up after boot: retry after 1, 2, 5 and 10 minutes while updates are due
-			if (this.isActiveTime())
-				this.retryLater("powerflow", () => this.fetchPowerFlowAsync(), [60*1000, 2*60*1000, 5*60*1000, 10*60*1000]);
+			// e.g. network not yet up after boot: retry after 1, 2, 5 and 10 minutes, but only if someone is around
+			if (Date.now() - this.lastPresence < 30*60*1000)
+				this.retryLater("powerflow", () => this.requestPowerFlowUpdate("retry"), [60*1000, 2*60*1000, 5*60*1000, 10*60*1000]);
 		}
 	},
 

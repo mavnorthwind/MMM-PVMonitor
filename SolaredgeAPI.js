@@ -8,6 +8,7 @@ const path = require('path');
 
 const BASE_URL = 'https://monitoringapi.solaredge.com/v2';
 const TOKEN_FILE = path.join(__dirname, 'tokens.json');
+const CREDITS_FILE = path.join(__dirname, 'credits.json');
 const TOKEN_REFRESH_MARGIN_MS = 5*60*1000;
 const MAX_QUARTER_HOUR_SPAN_MS = 11.5*60*60*1000; // API limit is 12h
 
@@ -23,22 +24,28 @@ class SolaredgeAPI {
 	#http = undefined;
     #maxPower = undefined;
 	#storageCache = new Map(); // timestamp (ms) -> { timeStamp, socPercent, power }
+	#storageFetchedAt = 0;
 	#storagePromise = undefined;
 	#loggedMeters = false;
+	#creditResetDay = 1;
+	#credits = { periodStart: "", used: 0 };
 
-    constructor(siteId, accessToken, refreshToken, clientId, clientSecret) {
+    constructor(siteId, accessToken, refreshToken, clientId, clientSecret, options = {}) {
         this.#siteId = siteId;
 		this.#clientId = clientId;
 		this.#clientSecret = clientSecret;
 		this.#configRefreshToken = refreshToken;
 		this.#accessToken = accessToken;
 		this.#refreshToken = refreshToken;
+		this.#creditResetDay = options.creditResetDay || 1;
 
 		this.#loadTokens();
+		this.#loadCredits();
 
 		this.#http = axios.create({ baseURL: BASE_URL });
 		this.#http.interceptors.request.use(async (config) => {
 			await this.#refreshIfExpiring();
+			this.#countCredit();
 			config.headers.Authorization = `Bearer ${this.#accessToken}`;
 			return config;
 		});
@@ -77,6 +84,48 @@ class SolaredgeAPI {
 
         fs.writeFileSync("maxPower.json", JSON.stringify(this.#maxPower));
     }
+
+	// Credits (one per API call) used in the current billing period. The period starts on creditResetDay.
+	get creditUsage() {
+		const start = this.#creditPeriodStart(new Date());
+		const key = this.#formatDay(start);
+		if (this.#credits.periodStart !== key)
+			this.#credits = { periodStart: key, used: 0 };
+
+		return {
+			used: this.#credits.used,
+			periodStart: start,
+			periodEnd: new Date(start.getFullYear(), start.getMonth()+1, start.getDate())
+		};
+	}
+
+	#creditPeriodStart(now) {
+		const day = Math.min(28, Math.max(1, this.#creditResetDay));
+		var start = new Date(now.getFullYear(), now.getMonth(), day);
+		if (start > now)
+			start = new Date(now.getFullYear(), now.getMonth()-1, day);
+		return start;
+	}
+
+	#loadCredits() {
+		try {
+			if (fs.existsSync(CREDITS_FILE))
+				this.#credits = JSON.parse(fs.readFileSync(CREDITS_FILE));
+		} catch (ex) {
+			console.error(`Error reading credits.json: ${ex}`);
+		}
+	}
+
+	// Counts every request that is sent, failed ones included, so the count errs on the safe side
+	#countCredit() {
+		this.creditUsage; // rolls over to a new period if necessary
+		this.#credits.used++;
+		try {
+			fs.writeFileSync(CREDITS_FILE, JSON.stringify(this.#credits));
+		} catch (ex) {
+			console.error(`Error writing credits.json: ${ex}`);
+		}
+	}
 
 	// Tokens saved in tokens.json win over the config, unless the config's refresh token was changed
 	#loadTokens() {
@@ -272,7 +321,7 @@ class SolaredgeAPI {
 				this.#http.get(`/sites/${this.#siteId}/meters/telemetry`, {
 					params: { resolution: "QUARTER_HOUR", from: from, to: to }
 				}),
-				this.#refreshStorageCache()
+				this.#refreshStorageCache(2*60*1000)
 			]);
 
 			console.debug(`Got meter data: ${JSON.stringify(meterRes.data)}`);
@@ -430,8 +479,14 @@ class SolaredgeAPI {
 		}
 	}
 
-	// Fetch storage telemetry of the last hours and merge it into the cache for today
-	#refreshStorageCache() {
+	// Fetch storage telemetry of the last hours and merge it into the cache for today.
+	// With maxAgeMs > 0 the cache is used as is if it was refreshed that recently (saves a credit).
+	#refreshStorageCache(maxAgeMs = 0) {
+		if (maxAgeMs > 0 && !this.#storagePromise && this.#storageCache.size > 0 &&
+			Date.now() - this.#storageFetchedAt < maxAgeMs) {
+			return Promise.resolve(this.#sortedStorageCache());
+		}
+
 		if (!this.#storagePromise) {
 			this.#storagePromise = (async () => {
 				try {
@@ -477,6 +532,7 @@ class SolaredgeAPI {
 					for (const key of [...this.#storageCache.keys()]) {
 						if (key < midnight.getTime()) this.#storageCache.delete(key);
 					}
+					this.#storageFetchedAt = Date.now();
 				} finally {
 					this.#storagePromise = undefined;
 				}

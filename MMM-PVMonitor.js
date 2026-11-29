@@ -18,9 +18,15 @@ Module.register("MMM-PVMonitor", {
 		refreshToken: "INSERT-REFRESH-TOKEN-HERE",
 		clientId: "INSERT-CLIENT-ID-HERE",
 		clientSecret: "INSERT-CLIENT-SECRET-HERE",
+		minAgeDay: 1000*60*15,
+		minAgeEvening: 1000*60*30,
+		eveningFrom: "18:00",
+		staleAfter: 1000*60*30,
+		heartbeat: 0,
 		activeFrom: "06:00",
 		activeUntil: "21:30",
-		interval: 1000*60*30
+		creditBudget: 1850,
+		creditResetDay: 1
 	},
 
 
@@ -175,8 +181,14 @@ Module.register("MMM-PVMonitor", {
 			this.updateDom(500);
 		}
 
+		if (notification === "POWERFLOW_UPDATING") {
+			document.getElementById("powerflowTable")?.classList.add("updating");
+		}
+
 		if (notification === "PVERROR") { // payload: { source: "powerflow"|"production"|"siteDetails"|"autarchy", message: string }
 			this.errors[payload.source] = payload.message;
+			if (payload.source === "powerflow")
+				document.getElementById("powerflowTable")?.classList.remove("updating");
 			this.updateSummary();
 		}
 
@@ -360,14 +372,10 @@ Module.register("MMM-PVMonitor", {
 		}
 	},
 
-	// Data is considered stale if it is older than 2 hours while updates are expected
+	// Data older than 2 hours is flagged: with presence driven updates this only happens if an update failed or was blocked
 	isStale: function() {
 		if (!this.timestamp) return false;
-		const toMinutes = (s) => { const [h, m] = s.split(":").map(Number); return h*60 + (m || 0); };
-		const now = new Date();
-		const minutes = now.getHours()*60 + now.getMinutes();
-		const active = minutes >= toMinutes(this.config.activeFrom) && minutes <= toMinutes(this.config.activeUntil);
-		return active && (now - this.timestamp) > 2*60*60*1000;
+		return (new Date() - this.timestamp) > 2*60*60*1000;
 	},
 
 	fillSummary: function(powerFlow) {
@@ -425,6 +433,7 @@ Module.register("MMM-PVMonitor", {
 			const tableHtml = this.fillTableTemplate(this.powerFlow);
 			const tableDiv = document.getElementById("powerflowTable");
 			tableDiv.innerHTML = tableHtml;
+			tableDiv.classList.remove("updating");
 			if (this.teslaData) this.updateTeslaData(this.teslaData);
 			
 			document.getElementById("powerflowLoading")?.remove();

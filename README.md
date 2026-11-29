@@ -10,9 +10,16 @@ Show SolarEdge Inverter data on your Magic Mirror
 - refreshToken: Refresh token to get a new accessToken if the old one expires
 - clientId: Client ID set up in the SolarEdge developer portal for your application
 - clientSecret: Client Secret set up in the SolarEdge developer portal for your application
-- interval: Interval (in ms) between power flow updates, default 30 minutes. The free tier of the API allows 2000 requests per month and a power flow update costs 2 requests, so plan accordingly
-- activeFrom / activeUntil: Time window ("HH:MM") in which power flow updates are made, default 06:00 - 21:30. No updates are made outside of it
-- Production and autarchy are fetched once a day at 00:10
+- minAgeDay / minAgeEvening: Minimum age (in ms) of the power flow data before it is fetched again, default 15 and 30 minutes. SolarEdge only publishes new data every 15 minutes
+- eveningFrom: Time ("HH:MM") from which minAgeEvening applies, default 18:00
+- staleAfter: Age (in ms) after which the table is dimmed while an update is in progress, default 30 minutes
+- heartbeat: Optional interval (in ms) for updates without anyone present, only between activeFrom and activeUntil (default 06:00 - 21:30). Default 0 (off)
+- creditBudget: Credits (API calls) per month the module should stay within, default 1850 (free tier: 2000). If the usage is projected to exceed it, updates are made less often, and they stop when it is used up
+- creditResetDay: Day of the month (1-28) your SolarEdge billing period starts, default 1
+
+Power flow updates are triggered by the presence detection (USER_PRESENCE notification) and when the module connects. A power flow update costs 2 credits. The credits used are counted in `credits.json`.
+
+- Production, autarchy and site details are fetched once a day at 00:10
 
 The current tokens are stored in `tokens.json` (access and refresh tokens are renewed automatically). If you put a new refreshToken into config.js, it replaces the stored tokens.
 
