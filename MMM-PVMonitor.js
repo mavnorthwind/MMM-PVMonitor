@@ -5,7 +5,8 @@ const DataSetIndices = Object.freeze({
 	MinPrice: 1,
 	MaxPrice: 2,
 	SpotPrices: 3,
-	Storage: 4, // Must be behind all others to be drawn in the background
+	TomorrowPrices: 4,
+	Storage: 5, // Must be behind all others to be drawn in the background
 });
 
 
@@ -154,11 +155,23 @@ Module.register("MMM-PVMonitor", {
 			console.log("SPOTPRICES received:", this.spotPrices);
 
 			const spotPriceDataset = [];
+			const tomorrowDataset = [];
+			const now = new Date();
+			const tomorrowStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
 			this.spotPrices.prices.forEach((val, index, array) => {
-				spotPriceDataset.push({ x:this.spotPrices.dates[index], y: val });
+				const date = new Date(this.spotPrices.dates[index]);
+				if (date < tomorrowStart) {
+					spotPriceDataset.push({ x: date, y: val });
+				} else {
+					// shown on today's time axis, shifted back by one calendar day
+					const shifted = new Date(date);
+					shifted.setDate(shifted.getDate() - 1);
+					tomorrowDataset.push({ x: shifted, y: val });
+				}
 			});
 
 			this.setChartData(DataSetIndices.SpotPrices, spotPriceDataset);
+			this.setChartData(DataSetIndices.TomorrowPrices, tomorrowDataset);
 
 			this.setChartData(DataSetIndices.CurrentPrice, [{ x: this.spotPrices.currentPriceDate, y: this.spotPrices.currentPrice }], `Current: ${this.spotPrices.currentPrice}ct`);
 			this.setChartData(DataSetIndices.MinPrice, [{ x: this.spotPrices.minTodayPriceDate, y: this.spotPrices.minTodayPrice }], `Min: ${this.spotPrices.minTodayPrice}ct`);
@@ -554,6 +567,16 @@ Module.register("MMM-PVMonitor", {
 						borderColor: '#080',
 						backgroundColor: '#080',
 						borderWidth: 2,
+						pointRadius: 0,
+						fill: false,
+						tension: 0.1
+					},
+					{	// Tomorrow's spot prices, drawn over today's time axis
+						label: "HIDDEN",
+						data: [],
+						borderColor: '#ff09',
+						backgroundColor: '#ff09',
+						borderWidth: 1,
 						pointRadius: 0,
 						fill: false,
 						tension: 0.1

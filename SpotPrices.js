@@ -257,10 +257,13 @@ class SpotPrices {
 
                 this.#unit = "ct/kWh";
 
+                // Prices not published yet may come as null: leave them out, so they don't show up as 0 ct
+                const valid = this.#spotpricedata.price.map((p, i) => p !== null && p !== undefined ? i : -1).filter(i => i >= 0);
+
                 // Convert from EUR/MWh to ct/kWh
-                this.#prices = this.#spotpricedata.price.map(p => Math.round(p) / 10);
+                this.#prices = valid.map(i => Math.round(this.#spotpricedata.price[i]) / 10);
                 // Convert from unix_seconds to Date
-                this.#dates = this.#spotpricedata.unix_seconds.map(d => new Date(d * 1000));
+                this.#dates = valid.map(i => new Date(this.#spotpricedata.unix_seconds[i] * 1000));
 
                 this.#minDate = new Date(Math.min(...this.#dates));
                 this.#maxDate = new Date(Math.max(...this.#dates));

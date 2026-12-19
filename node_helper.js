@@ -260,19 +260,30 @@ module.exports = NodeHelper.create({
 			console.log("Creating SpotPrices instance");
 			this.spotPrices = new SpotPrices();
 
-			if (!this.spotPrices.hasPrices ||
+			if (!this.spotPrices.hasData ||
 				this.spotPrices.maxDate < new Date()) // No prices for today
 			{
 				console.log("Fetching spot prices (no prices for today)");
 				await this.updateSpotPricesAsync();
 				await this.sendSpotPrices();
 			}
-			
-			schedule.scheduleJob('3 21 * * *', async () => { // Every day at 21:03
-				console.log("Scheduled job: Fetching spot prices at " + new Date().toLocaleTimeString());
-				await this.updateSpotPricesAsync();
-				await this.sendSpotPrices();
-			});
+
+			// Day-ahead prices are published around 13:00 (auction results ~12:45). From then on, check every
+			// 10 minutes until tomorrow's prices are there. The API is free, so no need to be stingy.
+			const checkTomorrow = async () => {
+				if (this.checkingTomorrow || this.spotPrices.hasTomorrowsPrices) return;
+				this.checkingTomorrow = true;
+				try {
+					console.log("Checking for tomorrow's spot prices at " + new Date().toLocaleTimeString());
+					await this.updateSpotPricesAsync(2);
+					await this.sendSpotPrices();
+				} finally {
+					this.checkingTomorrow = false;
+				}
+			};
+			schedule.scheduleJob('*/10 13-18 * * *', checkTomorrow);
+			if (new Date().getHours() >= 13)
+				checkTomorrow(); // e.g. after a restart
 			
 			// send spot prices to module every 15 minutes - cheap since we do caching
 			setInterval(async () => {
