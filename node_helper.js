@@ -293,9 +293,14 @@ module.exports = NodeHelper.create({
 	},
 
 	reportError: function(source, err) {
-		console.error(`Error fetching ${source}: ${err}`);
-		this.errors[source] = `${err}`;
-		this.sendSocketNotification("PVERROR", { source: source, message: `${err}` });
+		// AggregateError (several failed connection attempts) has no message of its own, so list the causes
+		var text = `${err}`;
+		const causes = (err.errors || []).map(e => e.code || e.message).filter(Boolean);
+		if (err.code || causes.length)
+			text += ` (${[err.code, ...new Set(causes)].filter(Boolean).join(", ")})`;
+		console.error(`Error fetching ${source}: ${text}`, err.errors || "");
+		this.errors[source] = text;
+		this.sendSocketNotification("PVERROR", { source: source, message: text });
 	},
 
 	// Retry a failed fetch later: daily fetches every 30 minutes, others with the given delays

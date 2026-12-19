@@ -492,14 +492,21 @@ class SolaredgeAPI {
 				try {
 					const now = new Date();
 					const midnight = this.#startOfDay(now);
-					const from = new Date(Math.max(midnight.getTime(), now.getTime() - MAX_QUARTER_HOUR_SPAN_MS));
-
-					const res = await this.#http.get(`/sites/${this.#siteId}/storage/telemetry`, {
-						params: {
-							resolution: "QUARTER_HOUR",
-							from: this.#formatDateTimeForAPI(from),
-							to: this.#formatDateTimeForAPI(now)
-						}});
+					// Continue where the cache ends (with some overlap to fill the last, incomplete buckets).
+					// The graph covers the whole day, so a gap of more than 12h takes a second request.
+					const latest = Math.max(0, ...this.#storageCache.keys());
+					var start = latest >= midnight.getTime() ? Math.max(midnight.getTime(), latest - 45*60*1000) : midnight.getTime();
+					const responses = [];
+					while (start < now.getTime()) {
+						const end = Math.min(now.getTime(), start + MAX_QUARTER_HOUR_SPAN_MS);
+						responses.push(await this.#http.get(`/sites/${this.#siteId}/storage/telemetry`, {
+							params: {
+								resolution: "QUARTER_HOUR",
+								from: this.#formatDateTimeForAPI(new Date(start)),
+								to: this.#formatDateTimeForAPI(new Date(end))
+							}}));
+						start = end;
+					}
 
 					const buckets = new Map();
 					const bucket = (ts) => {
@@ -508,6 +515,7 @@ class SolaredgeAPI {
 					};
 					const valid = (v) => v.value !== null && v.value !== undefined;
 
+					for (const res of responses) {
 					const batteries = res.data.storage || {};
 					for (const serial of Object.keys(batteries)) {
 						const b = batteries[serial];
@@ -517,6 +525,7 @@ class SolaredgeAPI {
 						// Unit PERCENTAGE is a fraction (0..1) in practice, PERCENTAGE_100 is 0..100
 						const socFactor = soe.unit === "PERCENTAGE_100" ? 1 : 100;
 						(soe.values || []).filter(valid).forEach(v => bucket(v.timestamp).soc.push(v.value * socFactor));
+					}
 					}
 
 					for (const [ts, b] of buckets) {
