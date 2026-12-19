@@ -518,16 +518,33 @@ Module.register("MMM-PVMonitor", {
         const footerPlugin = {
             id: "footerPlugin",
             afterDraw: (chart) => { // arrow function keeps "this" context
-                const { ctx, chartArea: { bottom, left } } = chart;
+                const { ctx, chartArea: { bottom, left, right } } = chart;
                 ctx.save();
                 ctx.font = "10px sans-serif";
                 ctx.fillStyle = "#aaa"; // light grey footer text
                 ctx.textAlign = "left";
 				var timestamp = "Unknown";
 				if (this.spotPrices && this.spotPrices.updateTimestamp) {
-					timestamp = new Date(this.spotPrices.updateTimestamp).toLocaleTimeString();
+					timestamp = new Date(this.spotPrices.updateTimestamp).toLocaleString();
 				}
                 ctx.fillText(`Data updated: ${timestamp}`, left, bottom - 5);
+
+				// Legend as small lines in the lower right corner, the last entry at the bottom
+				const ds = chart.data.datasets;
+				const labelOf = (i) => ds[i].label !== "HIDDEN" ? ds[i].label : undefined;
+				const entries = [
+					{ text: labelOf(DataSetIndices.CurrentPrice) || "Current", color: ds[DataSetIndices.CurrentPrice].borderColor },
+					{ text: labelOf(DataSetIndices.MinPrice) || "Min", color: ds[DataSetIndices.MinPrice].borderColor },
+					{ text: labelOf(DataSetIndices.MaxPrice) || "Max", color: ds[DataSetIndices.MaxPrice].borderColor },
+					{ text: "Today", color: ds[DataSetIndices.SpotPrices].borderColor },
+					{ text: "Tomorrow", color: ds[DataSetIndices.TomorrowPrices].borderColor },
+					{ text: "Battery", color: ds[DataSetIndices.Storage].borderColor },
+				];
+				ctx.textAlign = "right";
+				entries.forEach((e, i) => {
+					ctx.fillStyle = e.color;
+					ctx.fillText(e.text, right, bottom - 5 - (entries.length - 1 - i) * 12);
+				});
                 ctx.restore();
             }
         };
@@ -564,8 +581,8 @@ Module.register("MMM-PVMonitor", {
 					{	// Spot Prices
 						label: "HIDDEN",
 						data: [],
-						borderColor: '#080',
-						backgroundColor: '#080',
+						borderColor: '#9c9a',
+						backgroundColor: '#9c9a',
 						borderWidth: 2,
 						pointRadius: 0,
 						fill: false,
@@ -599,11 +616,7 @@ Module.register("MMM-PVMonitor", {
             maintainAspectRatio: false,
             plugins: {
 				legend: {
-					labels: {
-						filter: function(legendItem, chartData) {
-							return legendItem.text !== 'HIDDEN';
-						}
-					}
+					display: false
 				}
             },
 			scales: {
