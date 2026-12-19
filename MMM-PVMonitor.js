@@ -535,7 +535,7 @@ Module.register("MMM-PVMonitor", {
 				const entries = [
 					{ text: labelOf(DataSetIndices.CurrentPrice) || "Current", color: ds[DataSetIndices.CurrentPrice].borderColor },
 					{ text: labelOf(DataSetIndices.MinPrice) || "Min", color: ds[DataSetIndices.MinPrice].borderColor },
-					{ text: labelOf(DataSetIndices.MaxPrice) || "Max", color: ds[DataSetIndices.MaxPrice].borderColor },
+					{ text: labelOf(DataSetIndices.MaxPrice) || "Max", color: "#f66" },
 					{ text: "Today", color: ds[DataSetIndices.SpotPrices].borderColor },
 					{ text: "Tomorrow", color: ds[DataSetIndices.TomorrowPrices].borderColor },
 					{ text: "Battery", color: ds[DataSetIndices.Storage].borderColor },
@@ -581,8 +581,8 @@ Module.register("MMM-PVMonitor", {
 					{	// Spot Prices
 						label: "HIDDEN",
 						data: [],
-						borderColor: '#9c9a',
-						backgroundColor: '#9c9a',
+						borderColor: '#080',
+						backgroundColor: '#080',
 						borderWidth: 2,
 						pointRadius: 0,
 						fill: false,
